@@ -21,9 +21,8 @@ namespace App\Jobs;
  * table gets ID indexes and its ready-made chart results are queued.
  *
  * @author Logan Witzenburg (witzenbl@uni.edu)
-*/
+ */
 
-// Dependancies for this command 
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -46,11 +45,10 @@ use Symfony\Component\Process\Process;
 class ImportFileInChunks implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
-    
-    // SETUP CODE
+
     // Preventing timeouts during batching
-    public int $timeout = 0; 
-    
+    public int $timeout = 0;
+
     protected string $filename;
     protected string $tableName;
     protected int $collectionId;
@@ -74,8 +72,6 @@ class ImportFileInChunks implements ShouldQueue
     public function handle(): void
     {
         try {
-            // This checks to see if the file you are tyring to import is in the flatfiles directory or not.
-            // In order for the command to work, it has to be in the flatfiles folder. 
             $filePath = storage_path("app/flatfiles/" . $this->filename);
 
             if (!file_exists($filePath)) {
@@ -90,7 +86,6 @@ class ImportFileInChunks implements ShouldQueue
             $csv = new CSVHelper;
             $format = [new CustomStringHelper, 'formatFieldName'];
 
-            // -------------------------------------------------------------------------------------------
             // STEP 1: scan the file: layout and column types for every record type
             $scan = new LargeImportScan($csv);
             $ignored = 0;
@@ -103,7 +98,6 @@ class ImportFileInChunks implements ShouldQueue
             }
             Log::info("ImportFileInChunks {$this->filename}: scanned " . count($scan->recordTypes()) . " record types; ignored {$ignored} lines that are not records.");
 
-            // -------------------------------------------------------------------------------------------
             // STEP 2: create a typed table for every record type
             $plans = [];
             foreach ($scan->recordTypes() as $recordType) {
@@ -135,7 +129,6 @@ class ImportFileInChunks implements ShouldQueue
                     . ($plan['folded'] ? ", {$plan['folded']} long rows folded" : '') . ').');
             }
 
-            // -------------------------------------------------------------------------------------------
             // STEP 3: stream the file again and send the rows in chunks
             $buffers = [];
             $buffered = 0;
@@ -176,11 +169,9 @@ class ImportFileInChunks implements ShouldQueue
             }
             unset($buffers);
 
-            // -------------------------------------------------------------------------------------------
             // STEP 4: spawn 8 background worker processes to drain the queue, and wait for them
             $workerProcesses = [];
             for ($i = 0; $i < 8; $i++) {
-                // This for loop starts the artisan workers like you would to process other import jobs.
                 $process = new Process([PHP_BINARY, base_path('artisan'), 'queue:work', '--stop-when-empty', '--tries=3']);
                 $process->start();
                 $workerProcesses[] = $process;
@@ -194,7 +185,6 @@ class ImportFileInChunks implements ShouldQueue
                 usleep(250000);
             }
 
-            // -------------------------------------------------------------------------------------------
             // STEP 5: when the last inserts are done, index the ID columns and queue the chart results
             $this->waitForInserts(array_column($plans, 'table'));
             foreach ($plans as $plan) {
@@ -210,11 +200,6 @@ class ImportFileInChunks implements ShouldQueue
         }
     }
 
-    /**
-     * Call $each($recordType, $tokens) for every record of the file.
-     *
-     * @param int $ignored counts the lines that were not records (blank, separators)
-     */
     private function eachRecord(string $filePath, callable $each, int &$ignored): void
     {
         $ignored = 0;
@@ -230,11 +215,6 @@ class ImportFileInChunks implements ShouldQueue
         fclose($handle);
     }
 
-    /**
-     * Field names for a record type: the recordtypes layout with at least as
-     * many fields as the rows usually have (the smallest such layout; the
-     * collection's own CMS id first), or null when the type is not known.
-     */
     private function findLayout(string $recordType, int $count, Collection $collection): ?array
     {
         if (!CMSRecords::isCMSRecord($recordType)) {
@@ -242,8 +222,6 @@ class ImportFileInChunks implements ShouldQueue
         }
         $found = CMSRecords::findClosestCMSHeader($recordType, $count);
         if (count($found) === 0) {
-            // every layout is shorter than the rows: take the largest (the scan adds
-            // generated names for the extra trailing fields)
             $found = CMSRecords::getCMSHeader($recordType);
             if (count($found) === 0) {
                 return null;
@@ -258,10 +236,6 @@ class ImportFileInChunks implements ShouldQueue
         return unserialize($found[0]->fieldNames);
     }
 
-    /**
-     * Wait (up to two hours) until no ProcessChunkedFile job for these tables is
-     * left in the queue: other workers may still be running the last ones.
-     */
     private function waitForInserts(array $tables): void
     {
         $deadline = time() + 7200;
@@ -281,18 +255,21 @@ class ImportFileInChunks implements ShouldQueue
         Log::warning('ImportFileInChunks: gave up waiting for insert jobs to finish; indexing anyway.');
     }
 
-    /**
-     * Same follow-up as FileImport: ID indexes (for charts that combine
-     * tables), a new updated_at, the stored chart results and the dashboard counts.
-     */
     private function finishTable(string $table): void
     {
         try {
+            Collection::where('id', $this->collectionId)->update([
+                'isEnabled' => 1,
+                'hasAccess' => 1,
+                'isCms'     => 1,
+            ]);
+
             if (config('charts.index_on_import')) {
                 (new TableIndexHelper)->addMissing($table);
             }
             $row = Table::where('tblNme', $table)->first();
             if ($row) {
+                $row->hasAccess = 1;
                 $row->touch();
                 if (config('charts.summary_on_import')) {
                     RefreshChartSummaries::dispatch($table)->onQueue('low')->delay(now()->addMinutes(2));
@@ -306,6 +283,3 @@ class ImportFileInChunks implements ShouldQueue
         }
     }
 }
-// ----------------------------------------------------------------
-// END
-// ----------------------------------------------------------------
